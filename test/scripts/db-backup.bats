@@ -711,7 +711,7 @@ throwaway_answers() {
   [ "$status" -eq 0 ]
   grep -q '^docker-cli run -d --rm --name db-backup-verify-app-[0-9]* --network none .* example/image:1$' "$STUB_CALLS"
   grep -q '^docker-cli exec -i db-backup-verify-app-[0-9]* pg_restore -U postgres -d verify --no-owner --exit-on-error$' "$STUB_CALLS"
-  grep -q '^docker-cli rm -f db-backup-verify-app-[0-9]*$' "$STUB_CALLS"
+  grep -q '^docker-cli rm -f -v db-backup-verify-app-[0-9]*$' "$STUB_CALLS"
   [[ "$output" == *"restores, with 27 tables and 149327 rows"* ]]
   grep -q "query_to_xml(format('SELECT count(\*) AS c FROM %I.%I'" "$STUB_CALLS"
   [ "$(cat "$STUB_FIXTURES/docker-cli.pg_restore.stdin")" = "PGDMP app dump" ]
@@ -723,7 +723,7 @@ throwaway_answers() {
   run_at "$WED" verify
   [ "$status" -eq 1 ]
   [[ "$output" == *"the restored database holds no tables (got '0 0')"* ]]
-  grep -q '^docker-cli rm -f db-backup-verify-app-' "$STUB_CALLS"
+  grep -q '^docker-cli rm -f -v db-backup-verify-app-' "$STUB_CALLS"
   [[ "$output" == *"Verified 0 of 1 database(s); failed: app."* ]]
 }
 
@@ -766,7 +766,7 @@ throwaway_answers() {
   grep -q '^docker-cli exec -i db-backup-verify-media-[0-9]* mongorestore --quiet --archive --gzip$' "$STUB_CALLS"
   # Each throwaway container is gone before the next one starts, not left for the end of the run.
   local removed started
-  removed=$(grep -n '^docker-cli rm -f db-backup-verify-books-' "$STUB_CALLS" | head -1 | cut -d: -f1)
+  removed=$(grep -n '^docker-cli rm -f -v db-backup-verify-books-' "$STUB_CALLS" | head -1 | cut -d: -f1)
   started=$(grep -n '^docker-cli run .*db-backup-verify-media-' "$STUB_CALLS" | cut -d: -f1)
   (( removed < started ))
 }
@@ -868,6 +868,20 @@ throwaway_answers() {
   run_at "$WED" verify
   [ "$status" -eq 0 ]
   [[ "$output" == *"with 5 tables and 42 rows"* ]]
+}
+
+# The images declare volumes, and removing a container by hand pre-empts the --rm cleanup that would
+# delete them, so every removal names -v: on success, on failure, and from the exit trap.
+@test "verify removes every throwaway container together with its volumes" {
+  run_at "$WED"
+  throwaway_answers psql '27 149327'
+  run_at "$WED" verify
+  throwaway_answers psql '0 0'
+  run_at "$WED" verify
+  DOCKER_BIN=docker-cli run_snippet "$SCRIPT" "_verify_containers=(db-backup-verify-trap-1); cleanup"
+  [ "$(grep -c '^docker-cli rm ' "$STUB_CALLS")" -ge 3 ]
+  [ "$(grep '^docker-cli rm ' "$STUB_CALLS" | grep -vc '^docker-cli rm -f -v ')" -eq 0 ]
+  grep -q '^docker-cli rm -f -v db-backup-verify-trap-1$' "$STUB_CALLS"
 }
 
 @test "verify of an entry with no dumps fails" {

@@ -168,7 +168,7 @@ cleanup() {
     rm -rf -- "${f}"
   done
   for f in "${_verify_containers[@]}"; do
-    "${DOCKER_BIN}" rm -f "${f}" >/dev/null 2>&1 || true
+    "${DOCKER_BIN}" rm -f -v "${f}" >/dev/null 2>&1 || true
   done
 }
 
@@ -997,16 +997,17 @@ verify_entry() {
   fi
 
   # Registered here rather than inside verify_in_container, which runs in a command substitution whose
-  # changes to the array would never reach the EXIT trap.
+  # changes to the array would never reach the EXIT trap. Every removal passes -v: the images declare
+  # volumes, and removing a container by hand pre-empts the --rm cleanup that would otherwise delete them.
   throwaway="db-backup-verify-${name}-$$"
   _verify_containers+=("${throwaway}")
   if ! counts=$(verify_in_container "$1" "${dump}" "${errors}" "${throwaway}"); then
     log_tool_output "${name}" "${errors}" true
     log_error "${name}: ${dump} did not restore into a throwaway container."
-    "${DOCKER_BIN}" rm -f "${throwaway}" >/dev/null 2>&1 || true
+    "${DOCKER_BIN}" rm -f -v "${throwaway}" >/dev/null 2>&1 || true
     return 1
   fi
-  "${DOCKER_BIN}" rm -f "${throwaway}" >/dev/null 2>&1 || true
+  "${DOCKER_BIN}" rm -f -v "${throwaway}" >/dev/null 2>&1 || true
   read -r tables rows <<<"${counts}"
   if [[ "${ve2[0]}" == mongodb ]]; then
     log_info "${name}: ${dump} restores, with $(plural "${tables}" collection collections) and $(plural "${rows}" document documents)."
