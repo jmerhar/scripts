@@ -50,7 +50,10 @@ source "$(cd "$(dirname "$0")" && pwd -P)/../../lib/config.sh"
 : "${DAEMON_JSON:=/etc/docker/daemon.json}"
 : "${DOCKERD_BIN:=dockerd}"
 : "${SYSTEMCTL_BIN:=systemctl}"
-readonly DOCKER_BIN KILL_BIN PROC_ROOT STAT_BIN DAEMON_JSON DOCKERD_BIN SYSTEMCTL_BIN
+# GNU timeout, which bounds TIER_COMMAND and signals its whole process group when it overruns, so a hung
+# hook leaves nothing behind.
+: "${TIMEOUT_BIN:=timeout}"
+readonly DOCKER_BIN KILL_BIN PROC_ROOT STAT_BIN DAEMON_JSON DOCKERD_BIN SYSTEMCTL_BIN TIMEOUT_BIN
 
 # Seconds to wait for an orphan to exit after SIGKILL before giving up on it. Overridable for the
 # same reason as the commands above: the suite exercises a process that never exits.
@@ -169,8 +172,8 @@ parse_options() {
 ########################################
 # Load the configuration over the defaults and validate it.
 # Globals:
-#   DAEMON_TIMEOUT, HEALTH_TIMEOUT, POLL_INTERVAL, BATCH_SIZE, DEFAULT_TIER, TIER_LABEL,
-#   CGROUP_PARENT_TIERS, PRE_HOOK, POST_HOOK
+#   DAEMON_TIMEOUT, HEALTH_TIMEOUT, POLL_INTERVAL, BATCH_SIZE, DEFAULT_TIER, TIER_COMMAND, TIER_TIMEOUT,
+#   TIMEOUT_BIN, PRE_HOOK, POST_HOOK
 # Returns:
 #   0 when valid, 1 otherwise (the reason is logged).
 ########################################
@@ -182,35 +185,47 @@ load_settings() {
   POLL_INTERVAL=2
   BATCH_SIZE=3
   DEFAULT_TIER=50
-  TIER_LABEL="docker-live-upgrade.tier"
-  CGROUP_PARENT_TIERS=()
+  TIER_COMMAND=""
+  TIER_TIMEOUT=5
   PRE_HOOK=""
   POST_HOOK=""
 
   load_optional_config >/dev/null || return 1
-  validate_config int:DAEMON_TIMEOUT int:HEALTH_TIMEOUT int:POLL_INTERVAL int:BATCH_SIZE int:DEFAULT_TIER TIER_LABEL || return 1
+  validate_config int:DAEMON_TIMEOUT int:HEALTH_TIMEOUT int:POLL_INTERVAL int:BATCH_SIZE int:DEFAULT_TIER int:TIER_TIMEOUT || return 1
 
-  # The label is spliced into a Go template, so it must not carry anything that could end the string.
-  if [[ ! "${TIER_LABEL}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-    log_error "TIER_LABEL may contain only letters, digits, '.', '_', '/' and '-', got '${TIER_LABEL}'."
-    return 1
-  fi
-
-  local entry
-  for entry in "${CGROUP_PARENT_TIERS[@]}"; do
-    if [[ ! "${entry}" =~ ^[^=]+=[1-9][0-9]*$ ]]; then
-      log_error "CGROUP_PARENT_TIERS entries must look like 'name=<tier>', got '${entry}'."
+  # The config is sourced, so a setting this version no longer reads would be ignored without a word and
+  # change the repair order; it is refused instead.
+  local retired
+  for retired in CGROUP_PARENT_TIERS TIER_LABEL; do
+    if declare -p "${retired}" &>/dev/null; then
+      log_error "${retired} is no longer supported; set TIER_COMMAND instead (see the README's 'Migrating to TIER_COMMAND')."
       return 1
     fi
   done
+
+  # A hook that cannot run at all is a configuration mistake, refused once here rather than reported
+  # for every container.
+  if (( ${#TIER_COMMAND} > 0 )); then
+    if [[ ! -x "$(command -v -- "${TIER_COMMAND}" 2>/dev/null)" ]]; then
+      log_error "TIER_COMMAND '${TIER_COMMAND}' is not an executable command."
+      return 1
+    fi
+    if ! command -v "${TIMEOUT_BIN}" &>/dev/null; then
+      log_error "'${TIMEOUT_BIN}' was not found; TIER_COMMAND runs under it (it is part of GNU coreutils)."
+      return 1
+    fi
+  fi
 }
 
 ########################################
 # Print one container's state as a single '|'-separated line.
 #
 # One template for every lookup, so the snapshot and every later check read the same fields the same
-# way. '|' cannot appear in a container name, an ID, a status or a timestamp; the tier label's value
-# could carry one, which is why the tier is validated as an integer before it is used.
+# way. '|' cannot appear in a container name, an ID, a status or a timestamp.
+#
+# The seventh field says whether the container carries the retired docker-live-upgrade.tier label: "set"
+# when it does, nothing when it does not. Only its presence is printed, never its value, which could
+# hold a '|'.
 #
 # The template runs against the inspect JSON, where State.Health is absent for a container without a
 # healthcheck and Config.StopTimeout is absent when unset. Reaching either with a field access is a
@@ -222,11 +237,11 @@ load_settings() {
 # sharing another's network namespace reads "container:<id or name>", and last the sources of its bind
 # mounts, each followed by ';'.
 # Globals:
-#   DOCKER_BIN, TIER_LABEL
+#   DOCKER_BIN
 # Arguments:
 #   Container ID.
 # Outputs:
-#   id|name|status|started|pid|health|tier label|cgroup parent|stop timeout|project|service|depends on|
+#   id|name|status|started|pid|health|retired tier label|cgroup parent|stop timeout|project|service|depends on|
 #   network mode|bind sources
 # Returns:
 #   Non-zero when the container does not exist.
@@ -235,7 +250,7 @@ inspect_container() {
   local format
   format='{{.Id}}|{{.Name}}|{{.State.Status}}|{{.State.StartedAt}}|{{.State.Pid}}|'
   format+='{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}|'
-  format+="{{index .Config.Labels \"${TIER_LABEL}\"}}|{{.HostConfig.CgroupParent}}|{{index .Config \"StopTimeout\"}}|"
+  format+='{{if index .Config.Labels "docker-live-upgrade.tier"}}set{{end}}|{{.HostConfig.CgroupParent}}|{{index .Config "StopTimeout"}}|'
   format+='{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|'
   format+='{{index .Config.Labels "com.docker.compose.depends_on"}}|{{.HostConfig.NetworkMode}}|'
   format+='{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}};{{end}}{{end}}'
@@ -243,29 +258,67 @@ inspect_container() {
 }
 
 ########################################
-# Resolve a container's tier: its label when that is a positive integer, else its cgroup parent's
-# entry in CGROUP_PARENT_TIERS, else DEFAULT_TIER.
+# Ask TIER_COMMAND for a container's tier.
+#
+# The command gets the container's name as its one argument and prints the tier on stdout. It runs
+# under TIER_TIMEOUT, and its stderr is discarded. Printing nothing and exiting 0 is how it says it has
+# no tier for that container; a non-zero exit, a timeout, or anything but a positive integer after
+# surrounding whitespace is a failure.
 # Globals:
-#   CGROUP_PARENT_TIERS, DEFAULT_TIER
+#   TIER_COMMAND, TIER_TIMEOUT, TIMEOUT_BIN
 # Arguments:
-#   The tier label's value (may be empty).
-#   The cgroup parent (may be empty).
+#   The container's name.
+# Outputs:
+#   The tier on stdout, nothing when the command has none, or on failure the reason.
+# Returns:
+#   0 with a tier or none, 1 with a reason.
+########################################
+tier_from_command() {
+  local name="$1" out status=0
+  out=$("${TIMEOUT_BIN}" "${TIER_TIMEOUT}" "${TIER_COMMAND}" "${name}" 2>/dev/null) || status=$?
+  out="${out#"${out%%[![:space:]]*}"}"
+  out="${out%"${out##*[![:space:]]}"}"
+  if (( status == 124 )); then
+    printf 'timed out after %ss' "${TIER_TIMEOUT}"
+    return 1
+  fi
+  if (( status != 0 )); then
+    printf 'exited with status %s' "${status}"
+    return 1
+  fi
+  if (( ${#out} == 0 )); then
+    return 0
+  fi
+  if [[ ! "${out}" =~ ^[1-9][0-9]*$ ]]; then
+    printf "printed '%s', not a positive integer" "${out}"
+    return 1
+  fi
+  printf '%s' "${out}"
+}
+
+########################################
+# Resolve a container's tier: what TIER_COMMAND prints for it, else DEFAULT_TIER.
+#
+# A hook with no tier for the container falls back to DEFAULT_TIER quietly; one that fails is warned
+# about and falls back too, since a tier only orders the repair and is no reason to stop the run.
+# Globals:
+#   TIER_COMMAND, DEFAULT_TIER
+# Arguments:
+#   The container's name.
 # Outputs:
 #   The tier.
 ########################################
 resolve_tier() {
-  local label="$1" parent="$2" entry
-  if [[ "${label}" =~ ^[1-9][0-9]*$ ]]; then
-    printf '%s' "${label}"
-    return 0
-  fi
-  if (( ${#parent} > 0 )); then
-    for entry in "${CGROUP_PARENT_TIERS[@]}"; do
-      if [[ "${entry%=*}" == "${parent}" ]]; then
-        printf '%s' "${entry##*=}"
-        return 0
-      fi
-    done
+  local name="$1" answer
+  if (( ${#TIER_COMMAND} > 0 )); then
+    if ! answer=$(tier_from_command "${name}"); then
+      log_warn "${name}: TIER_COMMAND ${answer}; using DEFAULT_TIER (${DEFAULT_TIER})."
+    elif (( ${#answer} > 0 )); then
+      printf '%s' "${answer}"
+      return 0
+    else
+      log_debug "${name}: TIER_COMMAND gave no tier; using DEFAULT_TIER (${DEFAULT_TIER})."
+    fi
   fi
   printf '%s' "${DEFAULT_TIER}"
 }
@@ -279,18 +332,23 @@ resolve_tier() {
 #   Non-zero when Docker cannot list or inspect its containers.
 ########################################
 take_snapshot() {
-  local ids id line name status started pid health label parent stop project service depends_on network binds
+  local ids id line name status started pid health label stop project service depends_on network binds
   ids=$("${DOCKER_BIN}" ps --quiet --no-trunc) || return 1
   for id in ${ids}; do
     # A container that stopped between the listing and this lookup is simply not running.
     line=$(inspect_container "${id}") || continue
-    IFS='|' read -r id name status started pid health label parent stop project service depends_on network binds <<<"${line}"
+    IFS='|' read -r id name status started pid health label _ stop project service depends_on network binds <<<"${line}"
     [[ "${status}" == "running" ]] || continue
     _ids+=("${id}")
     _name[${id}]="${name#/}"
     _started[${id}]="${started}"
     _pid[${id}]="${pid}"
-    _tier[${id}]=$(resolve_tier "${label}" "${parent}")
+    _tier[${id}]=$(resolve_tier "${name#/}")
+    # The label set tiers in earlier releases and is ignored, which a host still carrying it should hear.
+    case "${label}" in
+      "" | "<no value>") ;;
+      *) log_warn "${name#/} carries a docker-live-upgrade.tier label, which is ignored; its tier comes from TIER_COMMAND." ;;
+    esac
     if [[ "${stop}" =~ ^[0-9]+$ ]]; then
       _stop[${id}]="${stop}"
     else
@@ -784,7 +842,7 @@ find_replacement() {
 #   _replaced, _failed, HEALTH_TIMEOUT
 ########################################
 verify_containers() {
-  local id line name status started pid health label parent stop replacement
+  local id line name status started pid health label stop replacement
   for id in "${_ids[@]}"; do
     if ! line=$(inspect_container "${id}"); then
       replacement=0
@@ -817,7 +875,7 @@ verify_containers() {
       esac
       continue
     fi
-    IFS='|' read -r id name status started pid health label parent stop _ <<<"${line}"
+    IFS='|' read -r id name status started pid health label _ stop _ <<<"${line}"
 
     if [[ "${status}" == "running" && "${started}" == "${_started[${id}]}" ]]; then
       _restored+=("${id}")
@@ -855,10 +913,10 @@ verify_containers() {
 ########################################
 wait_until_ready() {
   local id="$1" deadline=$(( SECONDS + HEALTH_TIMEOUT ))
-  local line name status started pid health label parent stop
+  local line name status started pid health label stop
   while true; do
     line=$(inspect_container "${id}") || return 1
-    IFS='|' read -r id name status started pid health label parent stop _ <<<"${line}"
+    IFS='|' read -r id name status started pid health label _ stop _ <<<"${line}"
     case "${status}" in
       running)
         if [[ "${health}" == "none" || "${health}" == "healthy" ]]; then
@@ -1028,12 +1086,12 @@ repair_containers() {
 ########################################
 check_awaited() {
   (( ${#_awaiting[@]} > 0 )) || return 0
-  local tie line name status started pid health label parent stop
+  local tie line name status started pid health label stop
   local -a still=()
   for tie in "${_awaiting[@]}"; do
     status=gone health=none
     if line=$(inspect_container "${tie}"); then
-      IFS='|' read -r _ name status started pid health label parent stop _ <<<"${line}"
+      IFS='|' read -r _ name status started pid health label _ stop _ <<<"${line}"
     fi
     if [[ "${status}" == running && ( "${health}" == none || "${health}" == healthy ) ]]; then
       unset "_not_ready[${tie}]"

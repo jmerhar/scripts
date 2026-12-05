@@ -31,8 +31,8 @@ container run with `--pid=host` has no namespace of its own, so its other proces
 
 - Repairs only what was not restored; a successful live-restore restarts nothing.
 - Never starts a container while its orphaned process is still alive.
-- Tier order from a container label, or from the systemd slice (`cgroup_parent`) a container
-  already runs in, so a host that groups containers by priority needs no new labels.
+- Tier order from a command you supply, `TIER_COMMAND`, so the order can come from wherever a host
+  already declares it: labels, compose files or a list of names.
 - Respects Compose `depends_on`, read from the labels Compose records on each container, and warns
   when a container's tier is earlier than its dependency's.
 - Restarts a live-restored container that bind-mounts a socket the command replaced, such as
@@ -94,9 +94,9 @@ All settings are optional; see [`docker-live-upgrade.conf`](docker-live-upgrade.
 | `HEALTH_TIMEOUT` | `300` | Seconds a started container has to be running and healthy. |
 | `POLL_INTERVAL` | `2` | Seconds between checks. |
 | `BATCH_SIZE` | `3` | Containers started together within a tier. |
-| `TIER_LABEL` | `docker-live-upgrade.tier` | Label holding a container's tier. |
-| `CGROUP_PARENT_TIERS` | none | Tiers by cgroup parent, as `name=<tier>` entries. |
-| `DEFAULT_TIER` | `50` | Tier for a container with neither. |
+| `TIER_COMMAND` | none | Command that prints a container's tier; see [Tiers](#tiers). |
+| `TIER_TIMEOUT` | `5` | Seconds each `TIER_COMMAND` call may take. |
+| `DEFAULT_TIER` | `50` | Tier for a container `TIER_COMMAND` gives none. |
 | `PRE_HOOK`, `POST_HOOK` | none | Command lines run with `bash -c`. |
 | `LOG_FILE` | `<prefix>/var/log/docker-live-upgrade.log` when installed | Log file, as well as the terminal. |
 
@@ -117,6 +117,34 @@ each container with its stop timeout, where with live-restore on it leaves them 
 host where Docker uses the systemd cgroup driver, that also needs the container scopes ordered before
 `docker.service` and a `TimeoutStopSec` on it that covers the longest stop timeout, or systemd stops
 the containers itself, in parallel, after 90 seconds.
+
+### Tiers
+
+Tiers set the repair order, lowest first. A container's tier is what `TIER_COMMAND` prints for it, or
+`DEFAULT_TIER` when there is no `TIER_COMMAND` or it gives none.
+
+`TIER_COMMAND` is one command, a path or a name on `PATH`, with no arguments of its own. It is run
+once for each running container before the command, with the container's name as its only argument,
+and prints the tier, a positive integer, on stdout. Printing nothing and exiting 0 means it has no tier
+for that container. A non-zero exit, output that is not a positive integer, or a call longer than
+`TIER_TIMEOUT` is warned about and the container gets `DEFAULT_TIER`; the run goes on. A
+`TIER_COMMAND` that is not an executable command stops the run before anything happens. It runs as root,
+like the script, with GNU `timeout` (from coreutils) bounding each call.
+
+A command reading a label of your choosing:
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/sbin/container-tier
+docker inspect --format '{{index .Config.Labels "tier"}}' "$1"
+```
+
+or one reading a file of `name tier` lines:
+
+```bash
+#!/usr/bin/env bash
+awk -v name="$1" '$1 == name { print $2 }' /usr/local/etc/container-tiers
+```
 
 ### Order
 
@@ -174,9 +202,31 @@ sudo docker-live-upgrade -- apt install --only-upgrade docker-ce docker-ce-cli c
 
 ```bash
 # /usr/local/etc/docker-live-upgrade.conf
-CGROUP_PARENT_TIERS=(system-critical.slice=10 system-bulk.slice=90)
+TIER_COMMAND=/usr/local/sbin/container-tier
 POST_HOOK='curl -fsS -d "$DOCKER_LIVE_UPGRADE_SUMMARY" https://ntfy.example/docker'
 ```
+
+### Migrating to TIER_COMMAND
+
+Version 2.0.0 reads tiers from `TIER_COMMAND` alone. A configuration still setting `CGROUP_PARENT_TIERS`
+or `TIER_LABEL` is refused, and a container still carrying a `docker-live-upgrade.tier` label is warned
+about and placed by `TIER_COMMAND` like any other.
+
+- **`TIER_LABEL` or the `docker-live-upgrade.tier` label:** keep the labels and read them with a
+  `TIER_COMMAND` like the label example under [Tiers](#tiers), naming your label, and remove
+  `TIER_LABEL` from the configuration.
+- **`CGROUP_PARENT_TIERS`:** move the mapping into a `TIER_COMMAND`. One that keeps the same order
+  by reading each container's cgroup parent:
+
+  ```bash
+  #!/usr/bin/env bash
+  case "$(docker inspect --format '{{.HostConfig.CgroupParent}}' "$1")" in
+    system-critical.slice) echo 10 ;;
+    system-bulk.slice) echo 90 ;;
+  esac
+  ```
+
+  Then remove `CGROUP_PARENT_TIERS` from the configuration.
 
 ### Exit Codes
 

@@ -29,6 +29,53 @@ setup() {
   write_kill_double
   write_stat_double
   write_daemon_doubles
+  write_tier_command
+  pick_timeout
+  # Every run asks the TIER_COMMAND double, which gives a container the tier `container` filed for it
+  # and nothing, so DEFAULT_TIER, otherwise.
+  printf 'TIER_COMMAND=%q\n' "$BATS_TEST_TMPDIR/tier-command" >> "$CONF"
+}
+
+########################################
+# Writes the TIER_COMMAND double. It logs its argument and answers from $FAKE/tiers/<name>: the file's
+# contents are printed, a $FAKE/tiers/<name>.fail holds an exit status, and a $FAKE/tiers/<name>.sleep
+# holds seconds to hang first. A name with no file prints nothing and succeeds.
+########################################
+write_tier_command() {
+  mkdir -p "$FAKE/tiers"
+  cat > "$BATS_TEST_TMPDIR/tier-command" <<'DOUBLE'
+#!/usr/bin/env bash
+printf 'tier-command %s\n' "$*" >> "$STUB_CALLS"
+f="$FAKE/tiers/$1"
+[[ -e "$f.sleep" ]] && sleep "$(cat "$f.sleep")"
+[[ -e "$f" ]] && cat "$f"
+[[ -e "$f.fail" ]] && exit "$(cat "$f.fail")"
+exit 0
+DOUBLE
+  chmod +x "$BATS_TEST_TMPDIR/tier-command"
+}
+
+########################################
+# Sets TIMEOUT_BIN to a real GNU timeout when one is installed, which the tool requires on the Debian
+# hosts it targets. Where there is none, as on the macOS runners, it is a double that runs the command
+# with no time limit, and REAL_TIMEOUT stays empty so the test of the limit itself can skip.
+########################################
+pick_timeout() {
+  REAL_TIMEOUT=""
+  local candidate
+  for candidate in timeout gtimeout; do
+    if "$candidate" --version 2>/dev/null | grep -q 'GNU coreutils'; then
+      REAL_TIMEOUT=$(command -v "$candidate")
+      break
+    fi
+  done
+  if [[ -n "$REAL_TIMEOUT" ]]; then
+    TIMEOUT_BIN="$REAL_TIMEOUT"
+  else
+    printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$BATS_TEST_TMPDIR/timeout-double"
+    chmod +x "$BATS_TEST_TMPDIR/timeout-double"
+    TIMEOUT_BIN="$BATS_TEST_TMPDIR/timeout-double"
+  fi
 }
 
 ########################################
@@ -198,13 +245,20 @@ DOUBLE
 ########################################
 # Writes a container's current state.
 # Arguments:
-#   id, name, status, started, pid, then optionally health (default healthy), tier label, cgroup
-#   parent, stop timeout, Compose project, Compose service, Compose depends_on, network mode (default
-#   bridge), bind sources (each followed by ';'). An absent label or stop timeout reads "<no value>",
-#   as real Docker prints it.
+#   id, name, status, started, pid, then optionally health (default healthy), tier, cgroup parent,
+#   stop timeout, Compose project, Compose service, Compose depends_on, network mode (default bridge),
+#   bind sources (each followed by ';'). A numeric tier is what the TIER_COMMAND double answers for the
+#   container's name; "set" instead marks it as carrying the retired tier label. An absent label or
+#   stop timeout reads "<no value>", as real Docker prints it.
 ########################################
 container() {
-  printf '%s|/%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" "${6:-healthy}" "${7:-<no value>}" "${8:-}" "${9:-<no value>}" "${10:-<no value>}" "${11:-<no value>}" "${12:-<no value>}" "${13:-bridge}" "${14:-}" > "$FAKE/state/$1"
+  local label="<no value>"
+  case "${7:-}" in
+    "") ;;
+    set) label=set ;;
+    *) printf '%s\n' "$7" > "$FAKE/tiers/$2" ;;
+  esac
+  printf '%s|/%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" "${6:-healthy}" "$label" "${8:-}" "${9:-<no value>}" "${10:-<no value>}" "${11:-<no value>}" "${12:-<no value>}" "${13:-bridge}" "${14:-}" > "$FAKE/state/$1"
 }
 
 ########################################
@@ -246,7 +300,7 @@ upgrade_does() {
 # separately, unpatched. Extra arguments go before the command.
 ########################################
 dlu_run() {
-  CONFIG_FILE="$CONF" DOCKER_BIN="$BATS_TEST_TMPDIR/docker-double" KILL_BIN="$BATS_TEST_TMPDIR/kill-double" STAT_BIN="$BATS_TEST_TMPDIR/stat-double" DAEMON_JSON="$FAKE/daemon.json" DOCKERD_BIN="$BATS_TEST_TMPDIR/dockerd-double" SYSTEMCTL_BIN="$BATS_TEST_TMPDIR/systemctl-double" PROC_ROOT="$PROC" KILL_GRACE=1 run_snippet "$SCRIPT" "
+  CONFIG_FILE="$CONF" TIMEOUT_BIN="$TIMEOUT_BIN" DOCKER_BIN="$BATS_TEST_TMPDIR/docker-double" KILL_BIN="$BATS_TEST_TMPDIR/kill-double" STAT_BIN="$BATS_TEST_TMPDIR/stat-double" DAEMON_JSON="$FAKE/daemon.json" DOCKERD_BIN="$BATS_TEST_TMPDIR/dockerd-double" SYSTEMCTL_BIN="$BATS_TEST_TMPDIR/systemctl-double" PROC_ROOT="$PROC" KILL_GRACE=1 run_snippet "$SCRIPT" "
     require_root() { :; }
     main $* -- bash \"\$FAKE/upgrade.sh\"
   "
@@ -437,20 +491,37 @@ require_non_root() {
   [[ "$output" == *"recorded 1 running containers"* ]]
 }
 
-@test "an invalid TIER_LABEL is rejected before the command" {
-  printf 'TIER_LABEL="x\\"}}"\n' >> "$CONF"
-  upgrade_does 'touch "$FAKE/ran"'
-  dlu_run
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"TIER_LABEL may contain only"* ]]
-  [ ! -e "$FAKE/ran" ]
+# The config is sourced, so a setting the tool no longer reads would otherwise be ignored silently and
+# change the repair order.
+@test "a leftover CGROUP_PARENT_TIERS or TIER_LABEL is refused before the command, pointing at the migration" {
+  local setting
+  for setting in 'CGROUP_PARENT_TIERS=(system-crit.slice=10)' 'TIER_LABEL=docker-live-upgrade.tier'; do
+    printf '%s\n' "$setting" > "$CONF"
+    upgrade_does 'touch "$FAKE/ran"'
+    dlu_run
+    [ "$status" -eq 1 ] || { echo "accepted: $setting" >&2; return 1; }
+    [[ "$output" == *"${setting%%=*} is no longer supported; set TIER_COMMAND instead"*"Migrating to TIER_COMMAND"* ]]
+    [ ! -e "$FAKE/ran" ]
+  done
 }
 
-@test "a malformed CGROUP_PARENT_TIERS entry is rejected" {
-  printf 'CGROUP_PARENT_TIERS=(system-crit.slice)\n' >> "$CONF"
+@test "a TIER_COMMAND that is not an executable command is refused before the command" {
+  local bad
+  for bad in "$BATS_TEST_TMPDIR/absent" "no-such-tier-command" "$BATS_TEST_TMPDIR"; do
+    printf 'TIER_COMMAND=%q\n' "$bad" > "$CONF"
+    upgrade_does 'touch "$FAKE/ran"'
+    dlu_run
+    [ "$status" -eq 1 ] || { echo "accepted: $bad" >&2; return 1; }
+    [[ "$output" == *"is not an executable command"* ]]
+    [ ! -e "$FAKE/ran" ]
+  done
+}
+
+@test "a non-integer TIER_TIMEOUT is rejected" {
+  printf 'TIER_TIMEOUT=soon\n' >> "$CONF"
   dlu_run
   [ "$status" -eq 1 ]
-  [[ "$output" == *"name=<tier>"* ]]
+  [[ "$output" == *"TIER_TIMEOUT must be a positive integer"* ]]
 }
 
 @test "a non-integer timeout is rejected" {
@@ -581,28 +652,107 @@ printf "bbb|/web|exited|t2|0|none|<no value>||<no value>\n" > "$FAKE/state/bbb"'
 
 # --- Order ------------------------------------------------------------------------------------
 
-@test "containers are started by tier: label, then cgroup parent, then the default" {
-  printf 'CGROUP_PARENT_TIERS=(crit.slice=10 bulk.slice=90)\n' >> "$CONF"
-  container a1 bulky running t 9999901 healthy "" bulk.slice
+@test "containers are started by the tier TIER_COMMAND gives them, then the default" {
+  printf '90\n' > "$FAKE/tiers/bulky"
+  printf '10\n' > "$FAKE/tiers/critical"
+  container a1 bulky running t 9999901
   container a2 plain running t 9999902
-  container a3 critical running t 9999903 healthy "" crit.slice
-  container a4 labelled running t 9999904 healthy 5 bulk.slice
+  container a3 critical running t 9999903
   upgrade_does 'for f in "$FAKE"/state/*; do IFS="|" read -r id name s st p h l c t <"$f"
 printf "%s|%s|exited|%s|0|none|%s|%s|%s\n" "$id" "$name" "$st" "$l" "$c" "$t" >"$f"; done'
   dlu_run
   [ "$status" -eq 2 ]
-  [ "$(call_line '^docker start a4')" -lt "$(call_line '^docker start a3')" ]
   [ "$(call_line '^docker start a3')" -lt "$(call_line '^docker start a2')" ]
+  [ "$(call_line '^docker start a2')" -lt "$(call_line '^docker start a1')" ]
+  stub_called 'tier-command bulky'
+  stub_called 'tier-command plain'
+}
+
+# The label set the tier in earlier releases. A container still carrying it is placed by TIER_COMMAND
+# like any other, and the label is called out so that it does not look as if it counted.
+@test "a container still carrying the retired tier label is warned about and placed by TIER_COMMAND" {
+  printf '90\n' > "$FAKE/tiers/labelled"
+  container a1 labelled running t 9999901 healthy set
+  container a2 plain running t 9999902
+  upgrade_does 'for f in "$FAKE"/state/*; do IFS="|" read -r id name s st p h l c t <"$f"
+printf "%s|%s|exited|%s|0|none|%s|%s|%s\n" "$id" "$name" "$st" "$l" "$c" "$t" >"$f"; done'
+  dlu_run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"labelled carries a docker-live-upgrade.tier label, which is ignored; its tier comes from TIER_COMMAND."* ]]
+  [[ "$output" != *"plain carries"* ]]
   [ "$(call_line '^docker start a2')" -lt "$(call_line '^docker start a1')" ]
 }
 
-@test "a tier label that is not an integer falls back to the cgroup parent's tier" {
-  run_snippet "$SCRIPT" '
-    CGROUP_PARENT_TIERS=(crit.slice=10) DEFAULT_TIER=50
-    printf "%s %s %s\n" "$(resolve_tier high crit.slice)" "$(resolve_tier 7 crit.slice)" "$(resolve_tier "" other)"
-  '
+@test "with no TIER_COMMAND every container has DEFAULT_TIER, and nothing is run for it" {
+  run_snippet "$SCRIPT" 'TIER_COMMAND="" DEFAULT_TIER=50; resolve_tier web'
   [ "$status" -eq 0 ]
-  [ "$output" = "10 7 50" ]
+  [ "$output" = "50" ]
+  [ "$(count_calls '^tier-command')" -eq 0 ]
+}
+
+########################################
+# Runs resolve_tier for "web" with the TIER_COMMAND double and DEFAULT_TIER 50.
+# Arguments:
+#   TIER_TIMEOUT, defaulting to 5.
+########################################
+tier_of_web() {
+  TIMEOUT_BIN="$TIMEOUT_BIN" run_snippet "$SCRIPT" "
+    TIER_COMMAND='$BATS_TEST_TMPDIR/tier-command' TIER_TIMEOUT=${1:-5} DEFAULT_TIER=50
+    resolve_tier web
+  "
+}
+
+@test "TIER_COMMAND's output may carry surrounding whitespace" {
+  printf '  40\n\n' > "$FAKE/tiers/web"
+  tier_of_web
+  [ "$status" -eq 0 ]
+  [ "$output" = "40" ]
+}
+
+@test "a TIER_COMMAND that fails or prints a non-integer falls back with a warning" {
+  printf '1\n' > "$FAKE/tiers/web.fail"
+  tier_of_web
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"web: TIER_COMMAND exited with status 1; using DEFAULT_TIER (50)."* ]]
+  [[ "$output" == *"50" ]]
+
+  rm "$FAKE/tiers/web.fail"
+  local bad
+  for bad in high 0 -3 4.5 "1 2"; do
+    printf '%s\n' "$bad" > "$FAKE/tiers/web"
+    tier_of_web
+    [[ "$output" == *"not a positive integer; using DEFAULT_TIER (50)."* ]] || { echo "accepted: $bad" >&2; return 1; }
+    [[ "$output" == *"50" ]]
+  done
+}
+
+# Printing nothing is how a hook that knows only some containers says it has no tier for this one.
+@test "a TIER_COMMAND that prints nothing falls back quietly" {
+  tier_of_web
+  [ "$status" -eq 0 ]
+  [ "$output" = "50" ]
+}
+
+@test "a TIER_COMMAND that hangs is stopped after TIER_TIMEOUT and falls back" {
+  [[ -n "$REAL_TIMEOUT" ]] || skip "needs GNU timeout, which the Debian hosts this tool targets have"
+  printf '30\n' > "$FAKE/tiers/web.sleep"
+  printf '10\n' > "$FAKE/tiers/web"
+  local before=$SECONDS
+  tier_of_web 1
+  [ $(( SECONDS - before )) -lt 10 ]
+  [[ "$output" == *"web: TIER_COMMAND timed out after 1s; using DEFAULT_TIER (50)."* ]]
+  [[ "$output" == *"50" ]]
+}
+
+# A hook that cannot place every container still lets the run repair them all.
+@test "a failing TIER_COMMAND does not stop the run" {
+  printf '2\n' > "$FAKE/tiers/web.fail"
+  container aaa web running t1 9999901
+  lost_in_upgrade aaa
+  dlu_run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"web: TIER_COMMAND exited with status 2"* ]]
+  stub_called 'docker start aaa'
 }
 
 @test "a batch is waited on before the next batch in the same tier starts" {

@@ -19,7 +19,7 @@ Backs up Postgres, MariaDB, MongoDB and SQLite databases with a daily, weekly an
 
 ### [`docker-live-upgrade`](docker-live-upgrade/)
 
-Runs a command that restarts the Docker daemon, such as a package upgrade, and repairs whatever live-restore did not carry across it: orphaned container processes are stopped first, so no container ever runs twice on one data directory, then affected containers are started in tier order a batch at a time, waiting for their healthchecks, and never before their Compose dependencies; containers tied to a restarted one by `restart: true` or a shared network namespace, or bind-mounting a socket the command replaced, are restarted too. Live-restore is turned on for the length of the run when it is off.
+Runs a command that restarts the Docker daemon, such as a package upgrade, and repairs whatever live-restore did not carry across it: orphaned container processes are stopped first, so no container ever runs twice on one data directory, then affected containers are started in the tier order a command of your choosing gives, a batch at a time, waiting for their healthchecks, and never before their Compose dependencies; containers tied to a restarted one by `restart: true` or a shared network namespace, or bind-mounting a socket the command replaced, are restarted too. Live-restore is turned on for the length of the run when it is off.
 
 `bash 4.4+` · deps: `jq` _(Linux only)_
 
