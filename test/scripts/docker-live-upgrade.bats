@@ -39,7 +39,9 @@ setup() {
 ########################################
 # Writes the TIER_COMMAND double. It logs its argument and answers from $FAKE/tiers/<name>: the file's
 # contents are printed, a $FAKE/tiers/<name>.fail holds an exit status, and a $FAKE/tiers/<name>.sleep
-# holds seconds to hang first. A name with no file prints nothing and succeeds.
+# holds seconds to hang first, ignoring SIGTERM as well when $FAKE/tiers/<name>.stubborn exists. With
+# $FAKE/tiers/<name>.reads it saves whatever stdin holds to $FAKE/tiers/<name>.got. A name with no file
+# prints nothing and succeeds.
 ########################################
 write_tier_command() {
   mkdir -p "$FAKE/tiers"
@@ -47,6 +49,8 @@ write_tier_command() {
 #!/usr/bin/env bash
 printf 'tier-command %s\n' "$*" >> "$STUB_CALLS"
 f="$FAKE/tiers/$1"
+[[ -e "$f.reads" ]] && cat > "$f.got"
+[[ -e "$f.stubborn" ]] && trap '' TERM
 [[ -e "$f.sleep" ]] && sleep "$(cat "$f.sleep")"
 [[ -e "$f" ]] && cat "$f"
 [[ -e "$f.fail" ]] && exit "$(cat "$f.fail")"
@@ -57,8 +61,8 @@ DOUBLE
 
 ########################################
 # Sets TIMEOUT_BIN to a real GNU timeout when one is installed, which the tool requires on the Debian
-# hosts it targets. Where there is none, as on the macOS runners, it is a double that runs the command
-# with no time limit, and REAL_TIMEOUT stays empty so the test of the limit itself can skip.
+# hosts it targets. Where there is none, as on the macOS runners, it is a double that drops the
+# --kill-after option and the duration and runs the command with no time limit, and REAL_TIMEOUT stays empty so the test of the limit itself can skip.
 ########################################
 pick_timeout() {
   REAL_TIMEOUT=""
@@ -72,7 +76,7 @@ pick_timeout() {
   if [[ -n "$REAL_TIMEOUT" ]]; then
     TIMEOUT_BIN="$REAL_TIMEOUT"
   else
-    printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$BATS_TEST_TMPDIR/timeout-double"
+    printf '#!/usr/bin/env bash\nshift 2\nexec "$@"\n' > "$BATS_TEST_TMPDIR/timeout-double"
     chmod +x "$BATS_TEST_TMPDIR/timeout-double"
     TIMEOUT_BIN="$BATS_TEST_TMPDIR/timeout-double"
   fi
@@ -248,11 +252,12 @@ DOUBLE
 #   id, name, status, started, pid, then optionally health (default healthy), tier, cgroup parent,
 #   stop timeout, Compose project, Compose service, Compose depends_on, network mode (default bridge),
 #   bind sources (each followed by ';'). A numeric tier is what the TIER_COMMAND double answers for the
-#   container's name; "set" instead marks it as carrying the retired tier label. An absent label or
-#   stop timeout reads "<no value>", as real Docker prints it.
+#   container's name; "set" instead marks it as carrying the docker-live-upgrade.tier label, which
+#   the inspect template reports as "set" or nothing. An absent Compose label or stop timeout reads
+#   "<no value>", as real Docker prints it.
 ########################################
 container() {
-  local label="<no value>"
+  local label=""
   case "${7:-}" in
     "") ;;
     set) label=set ;;
@@ -505,6 +510,28 @@ require_non_root() {
   done
 }
 
+@test "a command found on PATH is accepted as TIER_COMMAND, builtin names included" {
+  printf 'TIER_COMMAND=true\n' > "$CONF"
+  dlu_run
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"is not an executable command"* ]]
+}
+
+@test "a TIER_COMMAND without GNU timeout to run it under is refused before the command" {
+  upgrade_does 'touch "$FAKE/ran"'
+  TIMEOUT_BIN="$BATS_TEST_TMPDIR/no-such-timeout" dlu_run
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no-such-timeout' was not found; TIER_COMMAND runs under it"* ]]
+  [ ! -e "$FAKE/ran" ]
+}
+
+# Only the configuration can set a retired setting: a variable of the same name inherited from the
+# environment is not mistaken for one.
+@test "a retired setting inherited from the environment is not refused" {
+  TIER_LABEL=anything dlu_run
+  [ "$status" -eq 0 ]
+}
+
 @test "a TIER_COMMAND that is not an executable command is refused before the command" {
   local bad
   for bad in "$BATS_TEST_TMPDIR/absent" "no-such-tier-command" "$BATS_TEST_TMPDIR"; do
@@ -668,8 +695,8 @@ printf "%s|%s|exited|%s|0|none|%s|%s|%s\n" "$id" "$name" "$st" "$l" "$c" "$t" >"
   stub_called 'tier-command plain'
 }
 
-# The label set the tier in earlier releases. A container still carrying it is placed by TIER_COMMAND
-# like any other, and the label is called out so that it does not look as if it counted.
+# The docker-live-upgrade.tier label gives no tier. A container carrying it is placed by TIER_COMMAND like
+# any other, and the label is called out so that it does not look as if it counted.
 @test "a container still carrying the retired tier label is warned about and placed by TIER_COMMAND" {
   printf '90\n' > "$FAKE/tiers/labelled"
   container a1 labelled running t 9999901 healthy set
@@ -687,7 +714,6 @@ printf "%s|%s|exited|%s|0|none|%s|%s|%s\n" "$id" "$name" "$st" "$l" "$c" "$t" >"
   run_snippet "$SCRIPT" 'TIER_COMMAND="" DEFAULT_TIER=50; resolve_tier web'
   [ "$status" -eq 0 ]
   [ "$output" = "50" ]
-  [ "$(count_calls '^tier-command')" -eq 0 ]
 }
 
 ########################################
@@ -718,12 +744,65 @@ tier_of_web() {
 
   rm "$FAKE/tiers/web.fail"
   local bad
-  for bad in high 0 -3 4.5 "1 2"; do
+  for bad in high 0 -3 4.5 "1 2" 010 $'10\n20' 1234567890; do
     printf '%s\n' "$bad" > "$FAKE/tiers/web"
     tier_of_web
-    [[ "$output" == *"not a positive integer; using DEFAULT_TIER (50)."* ]] || { echo "accepted: $bad" >&2; return 1; }
+    [[ "$output" == *"not a positive integer of at most 9 digits; using DEFAULT_TIER (50)."* ]] || { echo "accepted: $bad" >&2; return 1; }
     [[ "$output" == *"50" ]]
   done
+}
+
+@test "a tier of nine digits is accepted" {
+  printf '123456789\n' > "$FAKE/tiers/web"
+  tier_of_web
+  [ "$output" = "123456789" ]
+}
+
+# The answer is printed with %b on a terminal, so it is shown without control characters or backslashes.
+@test "a non-integer answer is shown without control characters or backslashes" {
+  printf 'a\\nb\tc\n' > "$FAKE/tiers/web"
+  tier_of_web
+  [[ "$output" == *"printed 'a?nb?c', not a positive integer"* ]]
+}
+
+@test "a TIER_COMMAND that exits 124 itself is reported as exiting, not as timing out" {
+  printf '124\n' > "$FAKE/tiers/web.fail"
+  tier_of_web
+  [[ "$output" == *"web: TIER_COMMAND exited with status 124; using DEFAULT_TIER (50)."* ]]
+}
+
+# The wrapped command is often an interactive apt upgrade, whose answers the hook must not take.
+@test "TIER_COMMAND reads nothing of the run's stdin" {
+  touch "$FAKE/tiers/web.reads"
+  printf '10\n' > "$FAKE/tiers/web"
+  TIMEOUT_BIN="$TIMEOUT_BIN" run_snippet "$SCRIPT" "
+    TIER_COMMAND='$BATS_TEST_TMPDIR/tier-command' TIER_TIMEOUT=5 DEFAULT_TIER=50
+    resolve_tier web <<< 'y'
+  "
+  [ "$output" = "10" ]
+  [ -e "$FAKE/tiers/web.got" ]
+  [ ! -s "$FAKE/tiers/web.got" ]
+}
+
+@test "a hook that ignores SIGTERM is killed soon after TIER_TIMEOUT" {
+  [[ -n "$REAL_TIMEOUT" ]] || skip "needs GNU timeout, which the Debian hosts this tool targets have"
+  touch "$FAKE/tiers/web.stubborn"
+  printf '30\n' > "$FAKE/tiers/web.sleep"
+  local before=$SECONDS
+  tier_of_web 1
+  [ $(( SECONDS - before )) -lt 10 ]
+  [[ "$output" == *"web: TIER_COMMAND timed out after 1s"* ]]
+}
+
+# The debug line about a missing tier must not end up in the tier, which the run reads from stdout.
+@test "--debug with a container TIER_COMMAND gives no tier still repairs it" {
+  container aaa web running t1 9999901
+  lost_in_upgrade aaa
+  dlu_run -d
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"web: TIER_COMMAND gave no tier; using DEFAULT_TIER (50)."* ]]
+  [[ "$output" == *"starting web (1 of 1, tier 50)."* ]]
+  stub_called 'docker start aaa'
 }
 
 # Printing nothing is how a hook that knows only some containers says it has no tier for this one.

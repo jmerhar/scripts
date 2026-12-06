@@ -125,11 +125,12 @@ Tiers set the repair order, lowest first. A container's tier is what `TIER_COMMA
 
 `TIER_COMMAND` is one command, a path or a name on `PATH`, with no arguments of its own. It is run
 once for each running container before the command, with the container's name as its only argument,
-and prints the tier, a positive integer, on stdout. Printing nothing and exiting 0 means it has no tier
-for that container. A non-zero exit, output that is not a positive integer, or a call longer than
+and prints the tier, a positive integer of at most nine digits, on stdout. Printing nothing and exiting
+0 means it has no tier for that container. A non-zero exit, other output, or a call longer than
 `TIER_TIMEOUT` is warned about and the container gets `DEFAULT_TIER`; the run goes on. A
 `TIER_COMMAND` that is not an executable command stops the run before anything happens. It runs as root,
-like the script, with GNU `timeout` (from coreutils) bounding each call.
+like the script, with stdin from `/dev/null`, under GNU `timeout` (from coreutils), which sends SIGKILL
+two seconds after `TIER_TIMEOUT` to a call that ignores SIGTERM.
 
 A command reading a label of your choosing:
 
@@ -212,9 +213,10 @@ Version 2.0.0 reads tiers from `TIER_COMMAND` alone. A configuration still setti
 or `TIER_LABEL` is refused, and a container still carrying a `docker-live-upgrade.tier` label is warned
 about and placed by `TIER_COMMAND` like any other.
 
-- **`TIER_LABEL` or the `docker-live-upgrade.tier` label:** keep the labels and read them with a
-  `TIER_COMMAND` like the label example under [Tiers](#tiers), naming your label, and remove
-  `TIER_LABEL` from the configuration.
+- **`TIER_LABEL` or the `docker-live-upgrade.tier` label:** read your labels with a `TIER_COMMAND`
+  like the label example under [Tiers](#tiers), and remove `TIER_LABEL` from the configuration. A
+  label named `docker-live-upgrade.tier` is warned about on every run, so rename it (for example to
+  `tier`) when the containers are next recreated.
 - **`CGROUP_PARENT_TIERS`:** move the mapping into a `TIER_COMMAND`. One that keeps the same order
   by reading each container's cgroup parent:
 

@@ -50,8 +50,8 @@ source "$(cd "$(dirname "$0")" && pwd -P)/../../lib/config.sh"
 : "${DAEMON_JSON:=/etc/docker/daemon.json}"
 : "${DOCKERD_BIN:=dockerd}"
 : "${SYSTEMCTL_BIN:=systemctl}"
-# GNU timeout, which bounds TIER_COMMAND and signals its whole process group when it overruns, so a hung
-# hook leaves nothing behind.
+# GNU timeout, which bounds TIER_COMMAND: on an overrun it signals the hook's whole process group, and
+# sends SIGKILL to one that ignores SIGTERM.
 : "${TIMEOUT_BIN:=timeout}"
 readonly DOCKER_BIN KILL_BIN PROC_ROOT STAT_BIN DAEMON_JSON DOCKERD_BIN SYSTEMCTL_BIN TIMEOUT_BIN
 
@@ -179,7 +179,8 @@ parse_options() {
 ########################################
 load_settings() {
   # Seeded before the config is read, so a config may override any of them and a missing config
-  # leaves them in place.
+  # leaves them in place. The retired settings are cleared first, so only the config can set them.
+  unset CGROUP_PARENT_TIERS TIER_LABEL
   DAEMON_TIMEOUT=300
   HEALTH_TIMEOUT=300
   POLL_INTERVAL=2
@@ -206,7 +207,7 @@ load_settings() {
   # A hook that cannot run at all is a configuration mistake, refused once here rather than reported
   # for every container.
   if (( ${#TIER_COMMAND} > 0 )); then
-    if [[ ! -x "$(command -v -- "${TIER_COMMAND}" 2>/dev/null)" ]]; then
+    if ! type -P -- "${TIER_COMMAND}" &>/dev/null; then
       log_error "TIER_COMMAND '${TIER_COMMAND}' is not an executable command."
       return 1
     fi
@@ -260,10 +261,15 @@ inspect_container() {
 ########################################
 # Ask TIER_COMMAND for a container's tier.
 #
-# The command gets the container's name as its one argument and prints the tier on stdout. It runs
-# under TIER_TIMEOUT, and its stderr is discarded. Printing nothing and exiting 0 is how it says it has
-# no tier for that container; a non-zero exit, a timeout, or anything but a positive integer after
-# surrounding whitespace is a failure.
+# The command gets the container's name as its one argument and prints the tier on stdout. Its stdin is
+# /dev/null, so it can neither take input meant for the wrapped command nor stop on a terminal read, and
+# its stderr is discarded. It runs under TIER_TIMEOUT, with SIGKILL two seconds later for a hook that
+# ignores SIGTERM. Its stdout goes to a file rather than a pipe, so a background process it leaves
+# behind cannot hold the run up.
+#
+# Printing nothing and exiting 0 is how it says it has no tier for that container. A non-zero exit, a
+# timeout, or anything but a positive integer of at most nine digits after surrounding whitespace is a
+# failure; the digit limit keeps every tier within bash arithmetic.
 # Globals:
 #   TIER_COMMAND, TIER_TIMEOUT, TIMEOUT_BIN
 # Arguments:
@@ -274,11 +280,17 @@ inspect_container() {
 #   0 with a tier or none, 1 with a reason.
 ########################################
 tier_from_command() {
-  local name="$1" out status=0
-  out=$("${TIMEOUT_BIN}" "${TIER_TIMEOUT}" "${TIER_COMMAND}" "${name}" 2>/dev/null) || status=$?
+  local name="$1" captured out digits shown status=0 started=${SECONDS}
+  captured=$(mktemp "${TMPDIR:-/tmp}/docker-live-upgrade-tier.XXXXXX") || { printf 'could not be run: no temporary file'; return 1; }
+  "${TIMEOUT_BIN}" --kill-after=2 "${TIER_TIMEOUT}" "${TIER_COMMAND}" "${name}" < /dev/null > "${captured}" 2>/dev/null || status=$?
+  out=$(head -c 64 "${captured}")
+  rm -f -- "${captured}"
   out="${out#"${out%%[![:space:]]*}"}"
   out="${out%"${out##*[![:space:]]}"}"
-  if (( status == 124 )); then
+
+  # 124 is timeout's status for an overrun, and 137 its status after the SIGKILL; a hook that exits with
+  # either itself does so well inside the limit.
+  if (( (status == 124 || status == 137) && SECONDS - started >= TIER_TIMEOUT )); then
     printf 'timed out after %ss' "${TIER_TIMEOUT}"
     return 1
   fi
@@ -289,8 +301,18 @@ tier_from_command() {
   if (( ${#out} == 0 )); then
     return 0
   fi
-  if [[ ! "${out}" =~ ^[1-9][0-9]*$ ]]; then
-    printf "printed '%s', not a positive integer" "${out}"
+  # Tested by length and by case rather than [[ =~ ]], since the output may span lines.
+  digits="${out//[0-9]/}"
+  case "${out}" in
+    [1-9]*) ;;
+    *) digits="x" ;;
+  esac
+  if (( ${#digits} > 0 || ${#out} > 9 )); then
+    # Shown printable and backslash-free, since the warning is printed with %b on a terminal.
+    shown="${out:0:40}"
+    shown="${shown//[^[:print:]]/?}"
+    shown="${shown//\\/?}"
+    printf "printed '%s', not a positive integer of at most 9 digits" "${shown}"
     return 1
   fi
   printf '%s' "${out}"
@@ -317,7 +339,8 @@ resolve_tier() {
       printf '%s' "${answer}"
       return 0
     else
-      log_debug "${name}: TIER_COMMAND gave no tier; using DEFAULT_TIER (${DEFAULT_TIER})."
+      # To stderr: this function's stdout is the tier.
+      log_debug "${name}: TIER_COMMAND gave no tier; using DEFAULT_TIER (${DEFAULT_TIER})." >&2
     fi
   fi
   printf '%s' "${DEFAULT_TIER}"
@@ -344,9 +367,10 @@ take_snapshot() {
     _started[${id}]="${started}"
     _pid[${id}]="${pid}"
     _tier[${id}]=$(resolve_tier "${name#/}")
-    # The label set tiers in earlier releases and is ignored, which a host still carrying it should hear.
+    # The docker-live-upgrade.tier label gives no tier, and a container carrying it should not look as if
+    # it did.
     case "${label}" in
-      "" | "<no value>") ;;
+      "") ;;
       *) log_warn "${name#/} carries a docker-live-upgrade.tier label, which is ignored; its tier comes from TIER_COMMAND." ;;
     esac
     if [[ "${stop}" =~ ^[0-9]+$ ]]; then
